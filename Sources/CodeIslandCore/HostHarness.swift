@@ -43,8 +43,9 @@ public struct HostHarness: Sendable, Equatable {
     }
 
     public enum Surface: Sendable, Equatable {
-        /// The Electron desktop app. It registers no deep link that opens an
-        /// existing thread, so the best jump is bringing the app forward.
+        /// The Electron desktop app. A known thread opens through T3's
+        /// `t3code://threads/<environmentId>/<threadId>` deep link; without
+        /// one the jump falls back to bringing the app forward.
         case desktopApp(bundleId: String)
         /// A `t3` server (CLI, npx, or the launchd service) used from a browser.
         case browser
@@ -54,24 +55,36 @@ public struct HostHarness: Sendable, Equatable {
     public let surface: Surface
     /// The harness server process the agent descends from.
     public let serverPid: Int32
-    /// Candidate T3 state directories for `.browser`, most likely first.
+    /// Candidate T3 state directories, most likely first.
     public var stateDirectories: [String]
     /// Verified browser origin (e.g. `http://localhost:3773`) for `.browser`;
     /// nil when the server's runtime file could not be matched to `serverPid`.
     public var browserOrigin: String?
+    /// T3 thread mapping resolved from the state database at probe time.
+    public var t3EnvironmentId: String?
+    public var t3ThreadId: String?
+    /// True when the thread this session belongs to is a subagent/delegated
+    /// thread rather than a conversation the user opened in T3 Code.
+    public var t3ThreadIsSubagent: Bool
 
     public init(
         kind: Kind,
         surface: Surface,
         serverPid: Int32,
         stateDirectories: [String] = [],
-        browserOrigin: String? = nil
+        browserOrigin: String? = nil,
+        t3EnvironmentId: String? = nil,
+        t3ThreadId: String? = nil,
+        t3ThreadIsSubagent: Bool = false
     ) {
         self.kind = kind
         self.surface = surface
         self.serverPid = serverPid
         self.stateDirectories = stateDirectories
         self.browserOrigin = browserOrigin
+        self.t3EnvironmentId = t3EnvironmentId
+        self.t3ThreadId = t3ThreadId
+        self.t3ThreadIsSubagent = t3ThreadIsSubagent
     }
 
     /// Product name for the card chip. Not localized — it is a brand.
@@ -130,7 +143,12 @@ public enum HostHarnessResolver {
             return HostHarness(
                 kind: .t3Code,
                 surface: .desktopApp(bundleId: t3DesktopBundleId),
-                serverPid: ancestor.pid
+                serverPid: ancestor.pid,
+                stateDirectories: t3StateDirectories(
+                    arguments: ancestor.arguments,
+                    environment: ancestor.environment,
+                    homeDirectory: homeDirectory
+                )
             )
         }
         guard isT3ServerProcess(ancestor) else { return nil }
@@ -258,6 +276,19 @@ public enum HostHarnessResolver {
         } else {
             components.path = "/"
         }
+        return components.url
+    }
+
+    /// Deep link that opens a T3 Code desktop thread. T3's `promptLinkAppPath`
+    /// maps `t3code://threads/<environmentId>/<threadId>` to the app route
+    /// `/<environmentId>/<threadId>`.
+    public static func t3DesktopURL(environmentId: String?, threadId: String?) -> URL? {
+        guard let environmentId = pathSegment(environmentId),
+              let threadId = pathSegment(threadId) else { return nil }
+        var components = URLComponents()
+        components.scheme = "t3code"
+        components.host = "threads"
+        components.path = "/\(environmentId)/\(threadId)"
         return components.url
     }
 

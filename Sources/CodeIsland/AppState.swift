@@ -1699,6 +1699,12 @@ final class AppState {
     /// be re-applied without walking the ancestry again. (#321)
     private var hostHarnessProbes: [String: (pid: pid_t, harness: HostHarness?)] = [:]
     private var hostHarnessProbesInFlight: Set<String> = []
+    /// Sessions known to be T3 Code subagent/delegated threads. The user only
+    /// wants the main conversations T3 shows, so these never create a card or
+    /// receive attention; their hooks are dropped after the harness probe
+    /// identifies them.
+    @ObservationIgnored
+    private var suppressedT3SubagentSessions: Set<String> = []
     /// Throttle for probes that could not read the process (it had already
     /// exited, or the pid is a short-lived hook shell) — retried, not cached.
     private var hostHarnessProbeRetryAt: [String: Date] = [:]
@@ -1712,10 +1718,18 @@ final class AppState {
     /// Detect a UI harness (T3 Code) in the CLI's ancestry, off the main actor.
     /// Runs once per CLI pid; remote sessions never probe the local process table.
     private func maybeResolveHostHarness(for sessionId: String) {
+        if suppressedT3SubagentSessions.contains(sessionId) {
+            if sessions[sessionId] != nil { removeSession(sessionId) }
+            return
+        }
         guard let session = sessions[sessionId],
               !session.isRemote,
               let pid = session.cliPid, pid > 1 else { return }
         if let cached = hostHarnessProbes[sessionId], cached.pid == pid {
+            if cached.harness?.t3ThreadIsSubagent == true {
+                suppressT3SubagentSession(sessionId)
+                return
+            }
             if session.hostHarness != cached.harness {
                 sessions[sessionId]?.hostHarness = cached.harness
             }
@@ -1724,8 +1738,15 @@ final class AppState {
         guard !hostHarnessProbesInFlight.contains(sessionId),
               Date() >= hostHarnessProbeRetryAt[sessionId] ?? .distantPast else { return }
         hostHarnessProbesInFlight.insert(sessionId)
+        let source = session.source
+        let providerSessionId = session.providerSessionId
         Task.detached(priority: .utility) {
-            let result = HostHarnessSupport.probe(cliPid: pid)
+            let result = HostHarnessSupport.probe(
+                cliPid: pid,
+                sessionId: sessionId,
+                source: source,
+                providerSessionId: providerSessionId
+            )
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.hostHarnessProbesInFlight.remove(sessionId)
@@ -1736,10 +1757,21 @@ final class AppState {
                 } else {
                     self.hostHarnessProbeRetryAt[sessionId] = Date().addingTimeInterval(10)
                 }
+                if result.harness?.t3ThreadIsSubagent == true {
+                    self.suppressT3SubagentSession(sessionId)
+                    return
+                }
                 if self.sessions[sessionId]?.hostHarness != result.harness {
                     self.sessions[sessionId]?.hostHarness = result.harness
                 }
             }
+        }
+    }
+
+    private func suppressT3SubagentSession(_ sessionId: String) {
+        suppressedT3SubagentSessions.insert(sessionId)
+        if sessions[sessionId] != nil {
+            removeSession(sessionId)
         }
     }
 
@@ -2129,6 +2161,7 @@ final class AppState {
         }
 
         let sessionId = event.sessionId ?? "default"
+        if suppressedT3SubagentSessions.contains(sessionId) { return }
         let normalizedEventName = EventNormalizer.normalize(event.eventName)
         // Claude Code compacting a finished session in the background: no
         // card to open again, none to wake — not by its PreCompact, nor by
@@ -2588,6 +2621,10 @@ final class AppState {
     ) {
         let event = permissionRequestWithCachedInput(event)
         let sessionId = event.sessionId ?? "default"
+        if suppressedT3SubagentSessions.contains(sessionId) {
+            continuation.resume(returning: Self.noDecisionAnswer)
+            return
+        }
         reviveRemovedSession(sessionId)
         if sessions[sessionId] == nil {
             sessions[sessionId] = SessionSnapshot()
@@ -3080,6 +3117,10 @@ final class AppState {
         hookConnectionId: UUID? = nil
     ) {
         let sessionId = event.sessionId ?? "default"
+        if suppressedT3SubagentSessions.contains(sessionId) {
+            continuation.resume(returning: Data("{}".utf8))
+            return
+        }
         reviveRemovedSession(sessionId)
         if sessions[sessionId] == nil {
             sessions[sessionId] = SessionSnapshot()
@@ -3138,6 +3179,10 @@ final class AppState {
         hookConnectionId: UUID? = nil
     ) {
         let sessionId = event.sessionId ?? "default"
+        if suppressedT3SubagentSessions.contains(sessionId) {
+            continuation.resume(returning: Self.noDecisionAnswer)
+            return
+        }
         reviveRemovedSession(sessionId)
         if sessions[sessionId] == nil {
             sessions[sessionId] = SessionSnapshot()

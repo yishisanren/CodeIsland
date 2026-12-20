@@ -18,9 +18,22 @@ enum HostHarnessSupport {
 
     private static let environmentKeys: Set<String> = ["T3CODE_HOME"]
 
+    struct T3ThreadTarget: Sendable, Equatable {
+        let environmentId: String
+        let threadId: String
+        let isSubagent: Bool
+    }
+
     /// Walk `cliPid`'s ancestry and resolve the hosting harness, if any.
     /// Blocking (sysctl + a small file read) — call off the main actor.
-    nonisolated static func probe(cliPid: pid_t) -> ProbeResult {
+    /// When the session identity is supplied, T3's thread mapping is resolved
+    /// in the same pass so callers can tell a main thread from a subagent one.
+    nonisolated static func probe(
+        cliPid: pid_t,
+        sessionId: String? = nil,
+        source: String? = nil,
+        providerSessionId: String? = nil
+    ) -> ProbeResult {
         let ancestry = collectAncestry(from: cliPid)
         guard !ancestry.isEmpty else { return ProbeResult(harness: nil, conclusive: false) }
         guard var harness = HostHarnessResolver.detect(
@@ -31,6 +44,17 @@ enum HostHarnessSupport {
         }
         if case .browser = harness.surface {
             verifyBrowserOrigin(&harness)
+        }
+        if harness.kind == .t3Code,
+           let target = t3ThreadTarget(
+               harness: harness,
+               sessionId: sessionId,
+               source: source,
+               providerSessionId: providerSessionId
+           ) {
+            harness.t3EnvironmentId = target.environmentId
+            harness.t3ThreadId = target.threadId
+            harness.t3ThreadIsSubagent = target.isSubagent
         }
         return ProbeResult(harness: harness, conclusive: true)
     }
@@ -106,35 +130,92 @@ enum HostHarnessSupport {
 
     /// Thread URL when T3's state maps this agent session to a thread, else
     /// T3's root (its thread list). The mapping is read at click time — the
-    /// harness records it lazily — from T3's internal `provider_session_runtime`
-    /// table; a schema change there degrades to the root URL, never to a
-    /// wrong thread.
+    /// harness records it lazily — from T3's state database; a schema change
+    /// there degrades to the root URL, never to a wrong thread.
     nonisolated static func t3BrowserURL(
         harness: HostHarness,
         sessionId: String?,
         session: SessionSnapshot
     ) -> URL? {
         guard let origin = harness.browserOrigin else { return nil }
-        guard let directory = harness.stateDirectories.first, let sessionId else {
-            return HostHarnessResolver.t3BrowserURL(origin: origin, environmentId: nil, threadId: nil)
-        }
-        let environmentId = (try? String(
-            contentsOfFile: (directory as NSString).appendingPathComponent("environment-id"),
-            encoding: .utf8
-        ))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidates = HostHarnessResolver.providerSessionIdCandidates(
+        let target = t3ThreadTarget(
+            harness: harness,
             sessionId: sessionId,
             source: session.source,
             providerSessionId: session.providerSessionId
         )
-        let threadId = environmentId == nil ? nil : lookupT3ThreadId(
-            databasePath: (directory as NSString).appendingPathComponent("state.sqlite"),
-            providerSessionIds: candidates
+        return HostHarnessResolver.t3BrowserURL(
+            origin: origin,
+            environmentId: target?.environmentId,
+            threadId: target?.threadId
         )
-        return HostHarnessResolver.t3BrowserURL(origin: origin, environmentId: environmentId, threadId: threadId)
     }
 
-    private nonisolated static func lookupT3ThreadId(databasePath: String, providerSessionIds: [String]) -> String? {
+    /// Deep link for a T3 Code desktop thread, or nil when the mapping is
+    /// unknown (then the caller just brings the app forward).
+    nonisolated static func t3DesktopURL(
+        harness: HostHarness,
+        sessionId: String?,
+        session: SessionSnapshot
+    ) -> URL? {
+        guard let target = t3ThreadTarget(
+            harness: harness,
+            sessionId: sessionId,
+            source: session.source,
+            providerSessionId: session.providerSessionId
+        ) else { return nil }
+        return HostHarnessResolver.t3DesktopURL(
+            environmentId: target.environmentId,
+            threadId: target.threadId
+        )
+    }
+
+    /// Resolve the T3 state directory that has both an environment id and a
+    /// thread row for this agent session. Checks the current `statev2.sqlite`
+    /// schema (`orchestration_v2_projection_provider_threads`) before the
+    /// legacy `state.sqlite` layout.
+    nonisolated static func t3ThreadTarget(
+        harness: HostHarness,
+        sessionId: String?,
+        source: String?,
+        providerSessionId: String?
+    ) -> T3ThreadTarget? {
+        guard let sessionId else { return nil }
+        let candidates = HostHarnessResolver.providerSessionIdCandidates(
+            sessionId: sessionId,
+            source: source ?? "",
+            providerSessionId: providerSessionId
+        )
+        guard !candidates.isEmpty else { return nil }
+        for directory in harness.stateDirectories {
+            guard let environmentId = trimmedFileContents(
+                (directory as NSString).appendingPathComponent("environment-id")
+            ) else { continue }
+            for databaseName in ["statev2.sqlite", "state.sqlite"] {
+                let databasePath = (directory as NSString).appendingPathComponent(databaseName)
+                guard let match = lookupT3Thread(databasePath: databasePath, providerSessionIds: candidates) else {
+                    continue
+                }
+                return T3ThreadTarget(
+                    environmentId: environmentId,
+                    threadId: match.threadId,
+                    isSubagent: match.isSubagent
+                )
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func trimmedFileContents(_ path: String) -> String? {
+        guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    private nonisolated static func lookupT3Thread(
+        databasePath: String,
+        providerSessionIds: [String]
+    ) -> (threadId: String, isSubagent: Bool)? {
         guard !providerSessionIds.isEmpty, FileManager.default.fileExists(atPath: databasePath) else { return nil }
         var db: OpaquePointer?
         guard sqlite3_open_v2(databasePath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
@@ -144,10 +225,63 @@ enum HostHarnessSupport {
         }
         defer { sqlite3_close_v2(db) }
         sqlite3_busy_timeout(db, 500)
+        if let match = lookupModernT3Thread(db: db, providerSessionIds: providerSessionIds) {
+            return match
+        }
+        return lookupLegacyT3Thread(db: db, providerSessionIds: providerSessionIds)
+    }
 
-        // Claude records its session id as `resume`, OpenCode/Cursor as
-        // `sessionId`, Codex its thread id as `threadId`. LIMIT 2 so an
-        // ambiguous match is detected and refused rather than guessed.
+    /// T3 Code 0.1.18+ stores the provider thread's native session id inside
+    /// `orchestration_v2_projection_provider_threads.payload_json`
+    /// (`nativeThreadRef.nativeId`), with the user-facing thread metadata —
+    /// including `lineage.relationshipToParent == "subagent"` — in
+    /// `orchestration_v2_projection_threads`.
+    private nonisolated static func lookupModernT3Thread(
+        db: OpaquePointer,
+        providerSessionIds: [String]
+    ) -> (threadId: String, isSubagent: Bool)? {
+        let sql = """
+            SELECT pt.thread_id,
+                   MAX(CASE WHEN COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') = 'subagent'
+                                  OR pt.thread_id LIKE 'thread:delegated-task:%'
+                            THEN 1 ELSE 0 END)
+            FROM orchestration_v2_projection_provider_threads AS pt
+            LEFT JOIN orchestration_v2_projection_threads AS t ON t.thread_id = pt.thread_id
+            WHERE json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') = ?1
+            GROUP BY pt.thread_id
+            LIMIT 2;
+            """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            if let statement { sqlite3_finalize(statement) }
+            return nil
+        }
+        defer { sqlite3_finalize(statement) }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for candidate in providerSessionIds {
+            sqlite3_reset(statement)
+            sqlite3_clear_bindings(statement)
+            sqlite3_bind_text(statement, 1, candidate, -1, transient)
+            var matches: [(String, Bool)] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                if let text = sqlite3_column_text(statement, 0) {
+                    matches.append((String(cString: text), sqlite3_column_int(statement, 1) != 0))
+                }
+            }
+            if matches.count == 1 { return (matches[0].0, matches[0].1) }
+        }
+        return nil
+    }
+
+    /// Older T3 Code builds: `state.sqlite` + `provider_session_runtime`.
+    /// Claude records its session id as `resume`, OpenCode/Cursor as
+    /// `sessionId`, Codex its thread id as `threadId`. LIMIT 2 so an
+    /// ambiguous match is detected and refused rather than guessed.
+    private nonisolated static func lookupLegacyT3Thread(
+        db: OpaquePointer,
+        providerSessionIds: [String]
+    ) -> (threadId: String, isSubagent: Bool)? {
         let sql = """
             SELECT thread_id FROM provider_session_runtime
             WHERE json_extract(resume_cursor_json, '$.resume') = ?1
@@ -173,7 +307,7 @@ enum HostHarnessSupport {
                     matches.append(String(cString: text))
                 }
             }
-            if matches.count == 1 { return matches[0] }
+            if matches.count == 1 { return (matches[0], false) }
         }
         return nil
     }
@@ -190,6 +324,21 @@ enum HostHarnessSupport {
             if let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleId }) {
                 if app.isHidden { app.unhide() }
                 app.activate()
+            }
+            if let sessionId {
+                // The sqlite read is small but still I/O; resolve the thread
+                // off the main actor, then open T3's deep link (or just
+                // launch the app when the mapping is unknown).
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if let url = t3DesktopURL(harness: harness, sessionId: sessionId, session: session) {
+                        DispatchQueue.main.async { NSWorkspace.shared.open(url) }
+                    } else if let url = TerminalActivator.appURL(forBundleId: bundleId) {
+                        DispatchQueue.main.async {
+                            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+                        }
+                    }
+                }
+                return true
             }
             if let url = TerminalActivator.appURL(forBundleId: bundleId) {
                 NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())

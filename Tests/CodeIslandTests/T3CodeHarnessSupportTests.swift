@@ -128,4 +128,98 @@ final class T3CodeHarnessSupportTests: XCTestCase {
         unverified.browserOrigin = nil
         XCTAssertNil(HostHarnessSupport.t3BrowserURL(harness: unverified, sessionId: "x", session: session(source: "claude")))
     }
+
+    // MARK: - statev2.sqlite (T3 Code 0.1.18+) and desktop deep links
+
+    private func makeModernStateDatabase(rows: [(threadId: String, nativeId: String, lineage: String?)]) throws {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open((stateDir as NSString).appendingPathComponent("statev2.sqlite"), &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let schema = """
+            CREATE TABLE orchestration_v2_projection_provider_threads (
+              provider_thread_id TEXT PRIMARY KEY,
+              thread_id TEXT,
+              provider TEXT NOT NULL,
+              status TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              payload_json TEXT NOT NULL
+            );
+            CREATE TABLE orchestration_v2_projection_threads (
+              thread_id TEXT PRIMARY KEY,
+              title TEXT NOT NULL,
+              payload_json TEXT NOT NULL
+            );
+            """
+        XCTAssertEqual(sqlite3_exec(db, schema, nil, nil, nil), SQLITE_OK)
+        for row in rows {
+            let lineageField = row.lineage.map { #","lineage":{"relationshipToParent":"\#($0)"}"# } ?? ""
+            let payload = #"{"nativeThreadRef":{"driver":"opencode","nativeId":"\#(row.nativeId)","strength":"strong"}\#(lineageField)}"#
+            let insertThread = """
+                INSERT INTO orchestration_v2_projection_provider_threads
+                  (provider_thread_id, thread_id, provider, status, updated_at, payload_json)
+                VALUES ('provider-thread-\(row.threadId)', '\(row.threadId)', 'opencode', 'active', 'now', '\(payload)');
+                """
+            XCTAssertEqual(sqlite3_exec(db, insertThread, nil, nil, nil), SQLITE_OK)
+            let threadPayload = row.lineage.map { #"{"lineage":{"relationshipToParent":"\#($0)"}}"# } ?? "{}"
+            let insert = """
+                INSERT INTO orchestration_v2_projection_threads (thread_id, title, payload_json)
+                VALUES ('\(row.threadId)', 'title', '\(threadPayload)');
+                """
+            XCTAssertEqual(sqlite3_exec(db, insert, nil, nil, nil), SQLITE_OK)
+        }
+    }
+
+    func testModernStateSchemaResolvesThreadForBrowserAndDesktop() throws {
+        try "env-1\n".write(toFile: (stateDir as NSString).appendingPathComponent("environment-id"), atomically: true, encoding: .utf8)
+        try makeModernStateDatabase(rows: [
+            ("5dbef6e8-e0dc-4e14-80e3-ff1fc4759c3e", "ses_d6caf4cceffehuTku8HX1R9dSz", nil),
+            ("thread:delegated-task:walk", "ses_d6c8ac27dfferhxosWdbab7CaZ", "subagent"),
+        ])
+
+        let mainSession = session(source: "opencode")
+        XCTAssertEqual(
+            HostHarnessSupport.t3BrowserURL(
+                harness: harness(),
+                sessionId: "opencode-ses_d6caf4cceffehuTku8HX1R9dSz",
+                session: mainSession
+            )?.absoluteString,
+            "http://localhost:3773/env-1/5dbef6e8-e0dc-4e14-80e3-ff1fc4759c3e"
+        )
+        XCTAssertEqual(
+            HostHarnessSupport.t3DesktopURL(
+                harness: harness(),
+                sessionId: "opencode-ses_d6caf4cceffehuTku8HX1R9dSz",
+                session: mainSession
+            )?.absoluteString,
+            "t3code://threads/env-1/5dbef6e8-e0dc-4e14-80e3-ff1fc4759c3e"
+        )
+
+        let mainTarget = HostHarnessSupport.t3ThreadTarget(
+            harness: harness(),
+            sessionId: "opencode-ses_d6caf4cceffehuTku8HX1R9dSz",
+            source: "opencode",
+            providerSessionId: nil
+        )
+        XCTAssertEqual(mainTarget?.threadId, "5dbef6e8-e0dc-4e14-80e3-ff1fc4759c3e")
+        XCTAssertEqual(mainTarget?.isSubagent, false)
+
+        let subTarget = HostHarnessSupport.t3ThreadTarget(
+            harness: harness(),
+            sessionId: "opencode-ses_d6c8ac27dfferhxosWdbab7CaZ",
+            source: "opencode",
+            providerSessionId: nil
+        )
+        XCTAssertEqual(subTarget?.threadId, "thread:delegated-task:walk")
+        XCTAssertEqual(subTarget?.isSubagent, true)
+    }
+
+    func testDesktopDeepLinkRejectsUnsafeIds() {
+        XCTAssertNil(HostHarnessResolver.t3DesktopURL(environmentId: "env", threadId: nil))
+        XCTAssertNil(HostHarnessResolver.t3DesktopURL(environmentId: nil, threadId: "thread"))
+        XCTAssertNil(HostHarnessResolver.t3DesktopURL(environmentId: "env", threadId: "../evil"))
+        XCTAssertEqual(
+            HostHarnessResolver.t3DesktopURL(environmentId: "env-1", threadId: "thread-a")?.absoluteString,
+            "t3code://threads/env-1/thread-a"
+        )
+    }
 }
