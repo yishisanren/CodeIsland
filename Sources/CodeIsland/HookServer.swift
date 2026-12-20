@@ -343,6 +343,20 @@ class HookServer {
         return CodexPermissionRules.shouldDeferToCodexAutoReview(for: event)
     }
 
+    /// T3 Code `full-access` threads already approve every tool call in T3.
+    /// CodeIsland must not raise a duplicate card or hold the hook: answering
+    /// with `{}` leaves the decision to T3 Code's own permission flow.
+    nonisolated static func shouldDeferPermissionRequestToT3Host(
+        _ event: HookEvent,
+        hostHarness: HostHarness?
+    ) -> Bool {
+        guard EventNormalizer.normalize(event.eventName) == "PermissionRequest",
+              event.toolName != "AskUserQuestion" else {
+            return false
+        }
+        return hostHarness?.isT3FullAccess == true
+    }
+
     private static let pluginMarkerBytes = Data("_via_plugin".utf8)
     private static let declaredParentMarkerBytes = Data(DeclaredSubsession.parentKey.utf8)
     private static let sourceMarkerBytes = Data(#""_source""#.utf8)
@@ -650,6 +664,14 @@ class HookServer {
 
         switch Self.routeKind(for: event) {
         case .permission:
+            if Self.shouldDeferPermissionRequestToT3Host(
+                event,
+                hostHarness: appState.resolvedHostHarness(for: event.sessionId ?? "default")
+            ) {
+                sendResponse(connection: connection, data: Data("{}".utf8))
+                return
+            }
+
             // Auto-approve safe internal tools without showing UI
             if let toolName = event.toolName, autoApproveTools.contains(toolName) {
                 let response = #"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#

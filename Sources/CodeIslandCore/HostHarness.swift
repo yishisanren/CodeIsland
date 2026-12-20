@@ -66,6 +66,9 @@ public struct HostHarness: Sendable, Equatable {
     /// True when the thread this session belongs to is a subagent/delegated
     /// thread rather than a conversation the user opened in T3 Code.
     public var t3ThreadIsSubagent: Bool
+    /// T3 Code runtime mode for the thread (e.g. `full-access`), read from
+    /// T3's state database. Nil when unknown or not T3-hosted.
+    public var t3RuntimeMode: String?
 
     public init(
         kind: Kind,
@@ -75,7 +78,8 @@ public struct HostHarness: Sendable, Equatable {
         browserOrigin: String? = nil,
         t3EnvironmentId: String? = nil,
         t3ThreadId: String? = nil,
-        t3ThreadIsSubagent: Bool = false
+        t3ThreadIsSubagent: Bool = false,
+        t3RuntimeMode: String? = nil
     ) {
         self.kind = kind
         self.surface = surface
@@ -85,6 +89,7 @@ public struct HostHarness: Sendable, Equatable {
         self.t3EnvironmentId = t3EnvironmentId
         self.t3ThreadId = t3ThreadId
         self.t3ThreadIsSubagent = t3ThreadIsSubagent
+        self.t3RuntimeMode = t3RuntimeMode
     }
 
     /// Product name for the card chip. Not localized — it is a brand.
@@ -103,6 +108,13 @@ public struct HostHarness: Sendable, Equatable {
         case .desktopApp: return true
         case .browser: return browserOrigin != nil
         }
+    }
+
+    /// T3 Code runs the agent with `full-access` (no approval needed); the
+    /// host already answers every permission request, so CodeIsland must not
+    /// raise its own card for the same tool call.
+    public var isT3FullAccess: Bool {
+        kind == .t3Code && t3RuntimeMode?.lowercased() == "full-access"
     }
 }
 

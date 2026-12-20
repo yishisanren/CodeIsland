@@ -1717,6 +1717,12 @@ final class AppState {
 
     /// Detect a UI harness (T3 Code) in the CLI's ancestry, off the main actor.
     /// Runs once per CLI pid; remote sessions never probe the local process table.
+    /// Harness resolved for a session, including probes whose result was
+    /// cached before the snapshot was rebuilt.
+    func resolvedHostHarness(for sessionId: String) -> HostHarness? {
+        sessions[sessionId]?.hostHarness ?? hostHarnessProbes[sessionId]?.harness
+    }
+
     private func maybeResolveHostHarness(for sessionId: String) {
         if suppressedT3SubagentSessions.contains(sessionId) {
             if sessions[sessionId] != nil { removeSession(sessionId) }

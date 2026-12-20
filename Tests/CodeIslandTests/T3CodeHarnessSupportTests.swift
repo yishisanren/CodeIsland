@@ -147,6 +147,7 @@ final class T3CodeHarnessSupportTests: XCTestCase {
             CREATE TABLE orchestration_v2_projection_threads (
               thread_id TEXT PRIMARY KEY,
               title TEXT NOT NULL,
+              runtime_mode TEXT NOT NULL DEFAULT 'full-access',
               payload_json TEXT NOT NULL
             );
             """
@@ -162,8 +163,8 @@ final class T3CodeHarnessSupportTests: XCTestCase {
             XCTAssertEqual(sqlite3_exec(db, insertThread, nil, nil, nil), SQLITE_OK)
             let threadPayload = row.lineage.map { #"{"lineage":{"relationshipToParent":"\#($0)"}}"# } ?? "{}"
             let insert = """
-                INSERT INTO orchestration_v2_projection_threads (thread_id, title, payload_json)
-                VALUES ('\(row.threadId)', 'title', '\(threadPayload)');
+                INSERT INTO orchestration_v2_projection_threads (thread_id, title, runtime_mode, payload_json)
+                VALUES ('\(row.threadId)', 'title', 'full-access', '\(threadPayload)');
                 """
             XCTAssertEqual(sqlite3_exec(db, insert, nil, nil, nil), SQLITE_OK)
         }
@@ -202,6 +203,7 @@ final class T3CodeHarnessSupportTests: XCTestCase {
         )
         XCTAssertEqual(mainTarget?.threadId, "5dbef6e8-e0dc-4e14-80e3-ff1fc4759c3e")
         XCTAssertEqual(mainTarget?.isSubagent, false)
+        XCTAssertEqual(mainTarget?.runtimeMode, "full-access")
 
         let subTarget = HostHarnessSupport.t3ThreadTarget(
             harness: harness(),
@@ -221,5 +223,33 @@ final class T3CodeHarnessSupportTests: XCTestCase {
             HostHarnessResolver.t3DesktopURL(environmentId: "env-1", threadId: "thread-a")?.absoluteString,
             "t3code://threads/env-1/thread-a"
         )
+    }
+
+    func testT3FullAccessPermissionDefersToT3Host() throws {
+        let harness = HostHarness(
+            kind: .t3Code,
+            surface: .desktopApp(bundleId: HostHarnessResolver.t3DesktopBundleId),
+            serverPid: 1,
+            t3RuntimeMode: "full-access"
+        )
+        XCTAssertTrue(harness.isT3FullAccess)
+        let permission = try XCTUnwrap(HookEvent(from: JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "t3_thread_send",
+            "session_id": "s-t3",
+        ])))
+        XCTAssertTrue(HookServer.shouldDeferPermissionRequestToT3Host(permission, hostHarness: harness))
+
+        let question = try XCTUnwrap(HookEvent(from: JSONSerialization.data(withJSONObject: [
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "AskUserQuestion",
+            "session_id": "s-t3",
+        ])))
+        XCTAssertFalse(HookServer.shouldDeferPermissionRequestToT3Host(question, hostHarness: harness))
+
+        var manual = harness
+        manual.t3RuntimeMode = "approval-required"
+        XCTAssertFalse(HookServer.shouldDeferPermissionRequestToT3Host(permission, hostHarness: manual))
+        XCTAssertFalse(HookServer.shouldDeferPermissionRequestToT3Host(permission, hostHarness: nil))
     }
 }

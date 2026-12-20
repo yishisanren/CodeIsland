@@ -22,6 +22,7 @@ enum HostHarnessSupport {
         let environmentId: String
         let threadId: String
         let isSubagent: Bool
+        let runtimeMode: String?
     }
 
     /// Walk `cliPid`'s ancestry and resolve the hosting harness, if any.
@@ -55,6 +56,7 @@ enum HostHarnessSupport {
             harness.t3EnvironmentId = target.environmentId
             harness.t3ThreadId = target.threadId
             harness.t3ThreadIsSubagent = target.isSubagent
+            harness.t3RuntimeMode = target.runtimeMode
         }
         return ProbeResult(harness: harness, conclusive: true)
     }
@@ -199,7 +201,8 @@ enum HostHarnessSupport {
                 return T3ThreadTarget(
                     environmentId: environmentId,
                     threadId: match.threadId,
-                    isSubagent: match.isSubagent
+                    isSubagent: match.isSubagent,
+                    runtimeMode: match.runtimeMode
                 )
             }
         }
@@ -215,7 +218,7 @@ enum HostHarnessSupport {
     private nonisolated static func lookupT3Thread(
         databasePath: String,
         providerSessionIds: [String]
-    ) -> (threadId: String, isSubagent: Bool)? {
+    ) -> (threadId: String, isSubagent: Bool, runtimeMode: String?)? {
         guard !providerSessionIds.isEmpty, FileManager.default.fileExists(atPath: databasePath) else { return nil }
         var db: OpaquePointer?
         guard sqlite3_open_v2(databasePath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
@@ -239,12 +242,13 @@ enum HostHarnessSupport {
     private nonisolated static func lookupModernT3Thread(
         db: OpaquePointer,
         providerSessionIds: [String]
-    ) -> (threadId: String, isSubagent: Bool)? {
+    ) -> (threadId: String, isSubagent: Bool, runtimeMode: String?)? {
         let sql = """
             SELECT pt.thread_id,
                    MAX(CASE WHEN COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') = 'subagent'
                                   OR pt.thread_id LIKE 'thread:delegated-task:%'
-                            THEN 1 ELSE 0 END)
+                            THEN 1 ELSE 0 END),
+                   MAX(COALESCE(t.runtime_mode, ''))
             FROM orchestration_v2_projection_provider_threads AS pt
             LEFT JOIN orchestration_v2_projection_threads AS t ON t.thread_id = pt.thread_id
             WHERE json_extract(pt.payload_json, '$.nativeThreadRef.nativeId') = ?1
@@ -263,13 +267,18 @@ enum HostHarnessSupport {
             sqlite3_reset(statement)
             sqlite3_clear_bindings(statement)
             sqlite3_bind_text(statement, 1, candidate, -1, transient)
-            var matches: [(String, Bool)] = []
+            var matches: [(String, Bool, String?)] = []
             while sqlite3_step(statement) == SQLITE_ROW {
                 if let text = sqlite3_column_text(statement, 0) {
-                    matches.append((String(cString: text), sqlite3_column_int(statement, 1) != 0))
+                    let mode = sqlite3_column_text(statement, 2).map { String(cString: $0) }
+                    matches.append((
+                        String(cString: text),
+                        sqlite3_column_int(statement, 1) != 0,
+                        mode?.isEmpty == false ? mode : nil
+                    ))
                 }
             }
-            if matches.count == 1 { return (matches[0].0, matches[0].1) }
+            if matches.count == 1 { return (matches[0].0, matches[0].1, matches[0].2) }
         }
         return nil
     }
@@ -281,9 +290,9 @@ enum HostHarnessSupport {
     private nonisolated static func lookupLegacyT3Thread(
         db: OpaquePointer,
         providerSessionIds: [String]
-    ) -> (threadId: String, isSubagent: Bool)? {
+    ) -> (threadId: String, isSubagent: Bool, runtimeMode: String?)? {
         let sql = """
-            SELECT thread_id FROM provider_session_runtime
+            SELECT thread_id, COALESCE(runtime_mode, '') FROM provider_session_runtime
             WHERE json_extract(resume_cursor_json, '$.resume') = ?1
                OR json_extract(resume_cursor_json, '$.sessionId') = ?1
                OR json_extract(resume_cursor_json, '$.threadId') = ?1
@@ -301,13 +310,14 @@ enum HostHarnessSupport {
             sqlite3_reset(statement)
             sqlite3_clear_bindings(statement)
             sqlite3_bind_text(statement, 1, candidate, -1, transient)
-            var matches: [String] = []
+            var matches: [(String, String?)] = []
             while sqlite3_step(statement) == SQLITE_ROW {
                 if let text = sqlite3_column_text(statement, 0) {
-                    matches.append(String(cString: text))
+                    let mode = sqlite3_column_text(statement, 1).map { String(cString: $0) }
+                    matches.append((String(cString: text), mode?.isEmpty == false ? mode : nil))
                 }
             }
-            if matches.count == 1 { return (matches[0], false) }
+            if matches.count == 1 { return (matches[0].0, false, matches[0].1) }
         }
         return nil
     }
